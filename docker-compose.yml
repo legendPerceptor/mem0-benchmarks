@@ -18,15 +18,22 @@ services:
       - AWS_DEFAULT_REGION=${AWS_DEFAULT_REGION:-us-west-2}
       - SAGEMAKER_ENDPOINT_NAME=${SAGEMAKER_ENDPOINT_NAME:-}
       - QDRANT_HOST=qdrant
-      - QDRANT_PORT=6333
+      - QDRANT_PORT=6333  # Internal port (external mapping doesn't affect container networking)
       - COLLECTION_NAME=${COLLECTION_NAME:-memories}
+      - LLM_PROVIDER=${LLM_PROVIDER:-openai}
       - LLM_MODEL=${LLM_MODEL:-gpt-4o-mini}
+      - LLM_API_KEY=${LLM_API_KEY:-}
+      - LLM_BASE_URL=${LLM_BASE_URL:-}
+      - EMBEDDER_PROVIDER=${EMBEDDER_PROVIDER:-openai}
       - EMBEDDER_MODEL=${EMBEDDER_MODEL:-text-embedding-3-small}
+      - EMBEDDER_API_KEY=${EMBEDDER_API_KEY:-}
+      - EMBEDDER_BASE_URL=${EMBEDDER_BASE_URL:-}
+      - EMBEDDER_EMBEDDING_DIMS=${EMBEDDER_EMBEDDING_DIMS:-1024}
     volumes:
       - mem0_history:/app/history
-      # Custom config for advanced setups (Azure, Ollama, SageMaker, etc.)
-      # Uncomment and point to your config file:
-      # - ./mem0-config.yaml:/app/config.yaml:ro
+      # Custom config for advanced setups (GLM, Minimax, Azure, Ollama, SageMaker, etc.)
+      # Uncomment and mount your config file:
+      # - ./configs/glm.yaml:/app/config.yaml:ro
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
@@ -41,6 +48,10 @@ services:
       - "${QDRANT_PORT:-6333}:6333"
     volumes:
       - qdrant_data:/qdrant/storage
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
     healthcheck:
       test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/localhost/6333 && echo ok'"]
       interval: 5s

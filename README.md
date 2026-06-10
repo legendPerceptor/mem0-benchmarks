@@ -13,8 +13,9 @@ Open-source evaluation suite to run benchmarks on memory-augmented LLM systems. 
 ## Quick Start
 
 ```bash
-git clone https://github.com/mem0ai/memory-benchmarks.git
-cd memory-benchmarks
+git clone https://github.com/legendPerceptor/mem0-benchmarks.git
+cd mem0-benchmarks
+git checkout cn_dev
 pip install -r requirements.txt
 ```
 
@@ -109,6 +110,10 @@ All benchmarks accept these common flags:
 --answerer-model MODEL     LLM for answer generation (default: gpt-4o)
 --judge-model MODEL        LLM for judging (default: gpt-4o)
 --provider PROVIDER        LLM provider: openai, anthropic, azure (default: openai)
+--base-url URL             Custom OpenAI-compatible base URL (GLM, Minimax, etc.)
+--api-key KEY              API key for the answerer LLM
+--judge-base-url URL       Custom base URL for the judge (defaults to --base-url)
+--judge-api-key KEY        API key for the judge (defaults to --api-key)
 --top-k N                  Retrieved memories count (default: 200)
 --top-k-cutoffs LIST       Evaluate at multiple cutoffs (default: 10,20,50,200)
 --predict-only             Stop after search, skip answer+judge
@@ -149,6 +154,106 @@ See `configs/` for examples:
 - `configs/openai.yaml` — OpenAI (default)
 - `configs/azure-openai.yaml` — Azure OpenAI
 - `configs/ollama.yaml` — Fully local with Ollama (no API keys)
+
+### Using Chinese Models (GLM, Minimax, DeepSeek, etc.)
+
+The benchmark runners and the Mem0 server both support any OpenAI-compatible API endpoint. This is the recommended way to run benchmarks from China with domestic providers (Zhipu GLM, MiniMax, Volcengine DeepSeek, etc.) without a VPN.
+
+#### 1. Answerer / Judge LLMs (benchmark runners)
+
+> Note the model configurations (API_KEY, BASE_URL, etc.) can be set in the .env file so that you can start running LoCoMo using the following commands.
+
+```bash
+# 0. Start mem0 service
+docker compose down && docker compose up -d
+
+# 1. Reset Mem0 (clear all memories) The port 4847 should be changed to your mem0 port set in .env file
+curl -s -X POST http://localhost:4847/reset
+
+# 2. Delete old results
+rm -rf results/locomo/predicted_test*
+
+# 3. Run LoCoMo again. The port 4847 should be changed to your mem0 port set in .env file
+uv run python -m benchmarks.locomo.run --project-name test_deepseek_v4_flash --conversations 0 --categories 1 --mem0-host http://localhost:4847
+```
+
+
+Pass `--base-url` and `--api-key` on the CLI, or set the equivalent env vars. The provider stays `openai`; only the endpoint changes.
+
+CLI:
+
+```bash
+# LOCOMO
+python -m benchmarks.locomo.run \
+  --project-name my-cn-test \
+  --provider openai \
+  --base-url https://open.bigmodel.cn/api/paas/v4 \
+  --api-key $GLM_API_KEY \
+  --answerer-model glm-4-plus \
+  --judge-model glm-4-plus
+
+# LongMemEval / BEAM use the same flags
+python -m benchmarks.longmemeval.run \
+  --project-name my-cn-test \
+  --base-url https://open.bigmodel.cn/api/paas/v4 \
+  --api-key $GLM_API_KEY \
+  --answerer-model glm-4-plus \
+  --judge-model glm-4-plus \
+  --all-questions
+```
+
+You can point the answerer and judge at different providers via `--judge-base-url` / `--judge-api-key`.
+
+Env-var equivalent (pick up automatically if set in `.env`):
+
+```bash
+LLM_BASE_URL=https://open.bigmodel.cn/api/paas/v4   # GLM
+# LLM_BASE_URL=https://api.minimaxi.com/v1           # MiniMax
+# LLM_BASE_URL=https://ark.cn-beijing.volces.com/coding/api/v3  # Volcengine / DeepSeek
+LLM_API_KEY=your_api_key
+LLM_MODEL=glm-4-plus
+JUDGE_BASE_URL=https://open.bigmodel.cn/api/paas/v4
+JUDGE_API_KEY=your_api_key
+JUDGE_MODEL=glm-4-plus
+```
+
+Note: some Chinese providers (e.g. `glm-*`, `minimax-*`) don't support OpenAI's `response_format` JSON mode. The client falls back to a regex-based JSON extractor automatically for those models, so structured output still works.
+
+#### 2. Mem0 server (fact extraction + embeddings)
+
+Tell the Mem0 container to talk to a Chinese endpoint via `docker-compose.yml` environment variables. Two separate roles:
+
+- **LLM** (used during ingestion to extract facts) — set `LLM_PROVIDER`, `LLM_MODEL`, `LLM_API_KEY`, `LLM_BASE_URL`.
+- **Embedder** (turns facts into vectors) — set `EMBEDDER_PROVIDER`, `EMBEDDER_MODEL`, `EMBEDDER_API_KEY`, `EMBEDDER_BASE_URL`, `EMBEDDER_EMBEDDING_DIMS`. The Mem0 container ships with a custom `openai_compatible` embedder that reads these env vars at request time.
+
+Add to your `.env`:
+
+```bash
+# Fact-extraction LLM (use a strong model — quality matters here)
+LLM_PROVIDER=openai
+LLM_MODEL=glm-4-plus                       # or: DeepSeek-V3, MiniMax-Text-01, etc.
+LLM_API_KEY=your_api_key
+LLM_BASE_URL=https://open.bigmodel.cn/api/paas/v4
+
+# Embedder (any OpenAI-compatible embeddings endpoint)
+# Option A: a locally hosted embedder
+EMBEDDER_PROVIDER=openai
+EMBEDDER_MODEL=BAAI/bge-large-zh-v1.5
+EMBEDDER_API_KEY=dummy
+EMBEDDER_BASE_URL=http://172.17.0.1:8000/v1  # your local embedder (Linux host IP)
+EMBEDDER_EMBEDDING_DIMS=1024
+```
+
+`EMBEDDER_BASE_URL` must be reachable from inside the Mem0 container. On Linux use the Docker bridge gateway (`ip route show default` → usually `172.17.0.1`); on Mac/Windows use `host.docker.internal`. The shipped `OpenAICompatibleEmbedder` reads `EMBEDDER_*` env vars at startup, so a `docker compose restart mem0` is enough to pick up new values — no image rebuild needed for embedder swaps.
+
+Then start the stack as usual:
+
+```bash
+docker compose down && docker compose up -d
+```
+
+The server logs will confirm which providers it picked up, e.g. `Config: llm=openai/glm-4-plus, embedder=openai/BAAI/bge-large-zh-v1.5`.
+
 
 ## Results
 

@@ -74,9 +74,9 @@ def _load_config() -> dict:
             }
             # Propagate embedding_dims so Qdrant creates the collection
             # with the correct vector size
-            embed_dims = cfg.get("embedder", {}).get("config", {}).get("embedding_dims")
-            if embed_dims:
-                vs_config["embedding_model_dims"] = embed_dims
+            _embed_dims = int(os.getenv("EMBEDDER_EMBEDDING_DIMS", "1024"))
+            if _embed_dims:
+                vs_config["embedding_model_dims"] = _embed_dims
             cfg["vector_store"] = {"provider": "qdrant", "config": vs_config}
 
         logger.info(
@@ -91,6 +91,34 @@ def _load_config() -> dict:
 
     # ----- Fallback: build config from environment variables -----
     logger.info("No config file found — building from environment variables")
+
+    llm_provider = os.getenv("LLM_PROVIDER", "openai")
+    llm_config: dict[str, Any] = {
+        "model": os.getenv("LLM_MODEL", "gpt-4o-mini"),
+        "temperature": 0.1,
+    }
+    if os.getenv("LLM_API_KEY"):
+        llm_config["api_key"] = os.getenv("LLM_API_KEY")
+    if os.getenv("LLM_BASE_URL"):
+        llm_config["openai_base_url"] = os.getenv("LLM_BASE_URL")
+
+    # Use custom embedder if base_url is specified, otherwise use openai
+    # Note: only pass "model" to factory - custom params are read from env vars
+    if os.getenv("EMBEDDER_BASE_URL"):
+        embedder_provider = "openai_compatible"
+        embed_dims = int(os.getenv("EMBEDDER_EMBEDDING_DIMS", "1024"))
+        embedder_config = {
+            "model": os.getenv("EMBEDDER_MODEL", "BAAI/bge-large-zh-v1.5"),
+        }
+    else:
+        embedder_provider = "openai"
+        embed_dims = int(os.getenv("EMBEDDER_EMBEDDING_DIMS", "1024"))
+        embedder_config = {
+            "model": os.getenv("EMBEDDER_MODEL", "text-embedding-3-small"),
+        }
+        if os.getenv("OPENAI_API_KEY"):
+            embedder_config["api_key"] = os.getenv("OPENAI_API_KEY")
+
     return {
         "version": "v1.1",
         "vector_store": {
@@ -99,20 +127,16 @@ def _load_config() -> dict:
                 "host": os.getenv("QDRANT_HOST", "qdrant"),
                 "port": int(os.getenv("QDRANT_PORT", "6333")),
                 "collection_name": os.getenv("COLLECTION_NAME", "memories"),
+                "embedding_model_dims": embed_dims,
             },
         },
         "llm": {
-            "provider": os.getenv("LLM_PROVIDER", "openai"),
-            "config": {
-                "model": os.getenv("LLM_MODEL", "gpt-4o-mini"),
-                "temperature": 0.1,
-            },
+            "provider": llm_provider,
+            "config": llm_config,
         },
         "embedder": {
-            "provider": os.getenv("EMBEDDER_PROVIDER", "openai"),
-            "config": {
-                "model": os.getenv("EMBEDDER_MODEL", "text-embedding-3-small"),
-            },
+            "provider": embedder_provider,
+            "config": embedder_config,
         },
         "history_db_path": os.getenv("HISTORY_DB_PATH", "/app/history/history.db"),
     }
@@ -121,11 +145,73 @@ def _load_config() -> dict:
 config = _load_config()
 
 # ---------------------------------------------------------------------------
+# Custom OpenAI-compatible Embedder
+# ---------------------------------------------------------------------------
+
+from mem0.embeddings.base import EmbeddingBase
+
+
+class OpenAICompatibleEmbedder(EmbeddingBase):
+    """Custom embedder that reads base_url/api_key from environment variables.
+
+    This allows using GLM/Minimax or local embedders with Mem0.
+    The factory passes BaseEmbedderConfig as the first arg.
+    """
+
+    def __init__(self, base_config=None, **kwargs):
+        super().__init__(base_config)
+        # Read custom params from environment variables
+        self.model = os.getenv("EMBEDDER_MODEL", "BAAI/bge-large-zh-v1.5")
+        self.embedding_dims = int(os.getenv("EMBEDDER_EMBEDDING_DIMS", "1536"))
+        self.api_key = os.getenv("EMBEDDER_API_KEY", "")
+        self.base_url = os.getenv("EMBEDDER_BASE_URL", "")
+
+    def embed(self, text: str, memory_action: str | None = None) -> list[float]:
+        """Generate embedding for a single text."""
+        from openai import OpenAI
+
+        client_kwargs: dict[str, Any] = {}
+        if self.api_key:
+            client_kwargs["api_key"] = self.api_key
+        if self.base_url:
+            client_kwargs["base_url"] = self.base_url
+
+        client = OpenAI(**client_kwargs)
+        resp = client.embeddings.create(
+            model=self.model,
+            input=text,
+        )
+        return resp.data[0].embedding
+
+    async def aembed(self, text: str, memory_action: str | None = None) -> list[float]:
+        """Async version of embed."""
+        from openai import AsyncOpenAI
+
+        client_kwargs: dict[str, Any] = {}
+        if self.api_key:
+            client_kwargs["api_key"] = self.api_key
+        if self.base_url:
+            client_kwargs["base_url"] = self.base_url
+
+        client = AsyncOpenAI(**client_kwargs)
+        resp = await client.embeddings.create(
+            model=self.model,
+            input=text,
+        )
+        return resp.data[0].embedding
+
+    def get_embedding_dims(self) -> int:
+        return self.embedding_dims
+
+
+# ---------------------------------------------------------------------------
 # Register custom embedding providers
 # ---------------------------------------------------------------------------
 
 from mem0.utils.factory import EmbedderFactory
 
+# Register custom OpenAI-compatible embedder
+EmbedderFactory.provider_to_class["openai_compatible"] = "main.OpenAICompatibleEmbedder"
 # Register SageMaker embedder (allowlist patched in Dockerfile via sed)
 EmbedderFactory.provider_to_class["sagemaker"] = "sagemaker_embedder.SageMakerEmbedding"
 
@@ -231,14 +317,21 @@ def search_memories(req: SearchRequest):
     """Search memories by semantic similarity + BM25 + entity boost."""
     mem = _get_memory()
     params: dict[str, Any] = {"limit": req.limit}
+
+    # Build filters dict (mem0ai 2.0+ requires entity params in filters)
+    filters: dict[str, Any] = {}
     if req.user_id:
-        params["user_id"] = req.user_id
+        filters["user_id"] = req.user_id
     if req.agent_id:
-        params["agent_id"] = req.agent_id
+        filters["agent_id"] = req.agent_id
     if req.run_id:
-        params["run_id"] = req.run_id
+        filters["run_id"] = req.run_id
     if req.filters:
-        params["filters"] = req.filters
+        # Merge with any additional filters from request
+        filters.update(req.filters)
+    if filters:
+        params["filters"] = filters
+
     if req.rerank:
         params["rerank"] = True
 
@@ -258,19 +351,20 @@ def get_memories(
 ):
     """List all memories for a given user/agent/run."""
     mem = _get_memory()
-    params: dict[str, Any] = {}
+    # Build filters dict (mem0ai 2.0+ requires entity params in filters)
+    filters: dict[str, Any] = {}
     if user_id:
-        params["user_id"] = user_id
+        filters["user_id"] = user_id
     if agent_id:
-        params["agent_id"] = agent_id
+        filters["agent_id"] = agent_id
     if run_id:
-        params["run_id"] = run_id
+        filters["run_id"] = run_id
 
-    if not params:
+    if not filters:
         raise HTTPException(400, "Provide at least one of: user_id, agent_id, run_id")
 
     try:
-        return mem.get_all(**params)
+        return mem.get_all(filters=filters)
     except Exception as e:
         logger.exception("get_all() failed")
         raise HTTPException(500, str(e))
@@ -315,19 +409,20 @@ def delete_all_memories(
 ):
     """Delete all memories for a user/agent/run."""
     mem = _get_memory()
-    params: dict[str, Any] = {}
+    # Build filters dict (mem0ai 2.0+ requires entity params in filters)
+    filters: dict[str, Any] = {}
     if user_id:
-        params["user_id"] = user_id
+        filters["user_id"] = user_id
     if agent_id:
-        params["agent_id"] = agent_id
+        filters["agent_id"] = agent_id
     if run_id:
-        params["run_id"] = run_id
+        filters["run_id"] = run_id
 
-    if not params:
+    if not filters:
         raise HTTPException(400, "Provide at least one of: user_id, agent_id, run_id")
 
     try:
-        mem.delete_all(**params)
+        mem.delete_all(filters=filters)
         return {"message": "All memories deleted"}
     except Exception as e:
         raise HTTPException(500, str(e))

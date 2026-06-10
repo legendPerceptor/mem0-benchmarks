@@ -6,6 +6,8 @@ Pluggable async LLM client supporting multiple providers:
 - OpenAI (default)
 - Anthropic
 - Azure OpenAI
+- GLM (Zhipu AI) — OpenAI-compatible via base_url
+- Minimax — OpenAI-compatible via base_url
 
 Provides text generation and structured output (JSON/Pydantic).
 Includes retry logic and rate limiting.
@@ -262,17 +264,23 @@ class LLMClient:
             messages.append({"role": "system", "content": system})
         messages.append({"role": "user", "content": user})
 
+        # Check if response_format is supported (not supported by Minimax, GLM, etc.)
+        supports_response_format = not self.model.lower().startswith(("minimax", "glm"))
+
         for attempt in range(self.max_retries):
             try:
                 async with self.limiter:
+                    kwargs = {
+                        "model": self.model,
+                        "messages": messages,
+                        **self._openai_chat_temperature_kwargs(temperature),
+                        **self._openai_chat_token_limit_kwargs(max_tokens),
+                    }
+                    if supports_response_format:
+                        kwargs["response_format"] = {"type": "json_object"}
+
                     resp = await asyncio.wait_for(
-                        self._client.chat.completions.create(
-                            model=self.model,
-                            messages=messages,
-                            **self._openai_chat_temperature_kwargs(temperature),
-                            response_format={"type": "json_object"},
-                            **self._openai_chat_token_limit_kwargs(max_tokens),
-                        ),
+                        self._client.chat.completions.create(**kwargs),
                         timeout=self.timeout,
                     )
                 raw = resp.choices[0].message.content
@@ -282,7 +290,32 @@ class LLMClient:
                         continue
                     return {}
 
-                parsed = json.loads(raw.strip())
+                # Try to extract JSON from various formats
+                parsed = None
+
+                # Try direct parse first
+                try:
+                    parsed = json.loads(raw.strip())
+                except json.JSONDecodeError:
+                    # Try extracting JSON from markdown code blocks
+                    json_match = re.search(r'```(?:json)?\s*(\{.*?\})\s*```', raw, re.DOTALL)
+                    if json_match:
+                        try:
+                            parsed = json.loads(json_match.group(1))
+                        except json.JSONDecodeError:
+                            pass
+
+                    # Try extracting any JSON object from text
+                    if parsed is None:
+                        json_match = re.search(r'\{[^{}]*\}', raw, re.DOTALL)
+                        if json_match:
+                            try:
+                                parsed = json.loads(json_match.group())
+                            except json.JSONDecodeError:
+                                pass
+
+                if parsed is None:
+                    raise json.JSONDecodeError("Could not extract JSON from response", raw, 0)
 
                 # Unwrap nested "final" wrapper some models produce
                 if "final" in parsed and len(parsed) == 1:

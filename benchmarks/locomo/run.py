@@ -679,9 +679,9 @@ def parse_args() -> argparse.Namespace:
         description="Run LOCOMO-10 benchmark: ingest + search + answer + judge",
     )
     parser.add_argument("--project-name", required=True, help="Name for this eval run")
-    parser.add_argument("--answerer-model", default="gpt-5", help="Model for answer generation")
-    parser.add_argument("--judge-model", default="gpt-5", help="Model for judging")
-    parser.add_argument("--provider", default="openai", help="LLM provider (openai, anthropic, azure)")
+    parser.add_argument("--answerer-model", default=os.getenv("LLM_MODEL", "gpt-4o-mini"), help="Model for answer generation")
+    parser.add_argument("--judge-model", default=os.getenv("JUDGE_MODEL", os.getenv("LLM_MODEL", "gpt-4o-mini")), help="Model for judging")
+    parser.add_argument("--provider", default=os.getenv("LLM_PROVIDER", "openai"), help="LLM provider (openai, anthropic, azure)")
     parser.add_argument("--judge-provider", default=None, help="Judge provider (defaults to --provider)")
     parser.add_argument("--conversations", default="0,1,2,3,4,5,6,7,8,9", help="Comma-separated conversation indices")
     parser.add_argument("--top-k", type=int, default=200, help="Number of search results to retrieve")
@@ -715,6 +715,14 @@ def parse_args() -> argparse.Namespace:
                         help="Mem0 server URL (default: http://localhost:8888 for oss, https://api.mem0.ai for cloud)")
     parser.add_argument("--mem0-api-key", default=None,
                         help="Mem0 API key (cloud mode only)")
+    parser.add_argument("--base-url", default=os.getenv("LLM_BASE_URL"),
+                        help="Custom base URL for OpenAI-compatible providers (GLM, Minimax, etc.)")
+    parser.add_argument("--api-key", default=os.getenv("LLM_API_KEY"),
+                        help="API key for LLM provider")
+    parser.add_argument("--judge-base-url", default=os.getenv("JUDGE_BASE_URL"),
+                        help="Custom base URL for judge LLM (defaults to --base-url)")
+    parser.add_argument("--judge-api-key", default=os.getenv("JUDGE_API_KEY"),
+                        help="API key for judge LLM (defaults to --api-key)")
     return parser.parse_args()
 
 
@@ -754,9 +762,13 @@ async def async_main() -> None:
         evidence_lookup = load_evidence_lookup(dataset_path)
         print(f"  Evidence lookup: {len(evidence_lookup)} entries")
 
-    answerer = LLMClient(model=args.answerer_model, provider=args.provider, rpm=args.rpm)
+    answerer = LLMClient(model=args.answerer_model, provider=args.provider, rpm=args.rpm,
+                         base_url=args.base_url, api_key=args.api_key)
     judge_provider = args.judge_provider or args.provider
-    judge_llm = LLMClient(model=args.judge_model, provider=judge_provider, rpm=args.rpm)
+    judge_base_url = args.judge_base_url or args.base_url
+    judge_api_key = args.judge_api_key or args.api_key
+    judge_llm = LLMClient(model=args.judge_model, provider=judge_provider, rpm=args.rpm,
+                          base_url=judge_base_url, api_key=judge_api_key)
 
     if args.evaluate_only:
         expected_items = expected_locomo_question_items(

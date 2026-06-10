@@ -940,15 +940,15 @@ def parse_args() -> argparse.Namespace:
         help="Name for this eval run",
     )
     parser.add_argument(
-        "--answerer-model", default="gpt-5",
+        "--answerer-model", default=os.getenv("LLM_MODEL", "gpt-4o-mini"),
         help="Model for answer generation",
     )
     parser.add_argument(
-        "--judge-model", default="gpt-5",
+        "--judge-model", default=os.getenv("JUDGE_MODEL", os.getenv("LLM_MODEL", "gpt-4o-mini")),
         help="Model for judging",
     )
     parser.add_argument(
-        "--provider", default="openai",
+        "--provider", default=os.getenv("LLM_PROVIDER", "openai"),
         help="LLM provider (openai, anthropic, azure)",
     )
     parser.add_argument(
@@ -1044,6 +1044,14 @@ def parse_args() -> argparse.Namespace:
         "--mem0-api-key", default=None,
         help="Mem0 API key (cloud mode only)",
     )
+    parser.add_argument(
+        "--base-url", default=None,
+        help="Custom base URL for OpenAI-compatible providers (GLM, Minimax, etc.)",
+    )
+    parser.add_argument(
+        "--api-key", default=None,
+        help="API key for LLM provider (overrides env var)",
+    )
     return parser.parse_args()
 
 
@@ -1114,10 +1122,12 @@ async def async_main() -> None:
 
     answerer = LLMClient(
         model=args.answerer_model, provider=args.provider, rpm=args.rpm,
+        base_url=args.base_url, api_key=args.api_key,
     )
     judge_provider = args.judge_provider or args.provider
     judge_llm = LLMClient(
         model=args.judge_model, provider=judge_provider, rpm=args.rpm,
+        base_url=args.base_url, api_key=args.api_key,
     )
 
     if args.evaluate_only:
